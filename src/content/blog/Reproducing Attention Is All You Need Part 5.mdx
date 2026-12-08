@@ -1,0 +1,234 @@
+---
+title: "Reproducing “Attention Is All You Need” from Scratch (Part 5): Training the Transformer on English-to-Nepali Translation"
+description: "Train the Transformer in PyTorch for English-to-Nepali translation: tokenizer, dataset, masks, label smoothing loss, learning-rate warmup, and the training loop, with a sanity check before the long run."
+pubDate: "2026-12-14"
+tags: ["Machine Learning", "Deep Learning", "Transformers", "PyTorch", "NLP", "Machine Translation", "Nepali"]
+---
+
+{/* TODO: add BlogImage imports and figures if you have them, as in Part 4 */}
+
+## Introduction
+
+The model is complete. We have multi-head attention, positional encoding, the encoder, and the decoder. But a Transformer with random weights translates to nothing, so now we need to teach it.
+
+In this post, we train it for English-to-Nepali translation. The pipeline has six steps:
+
+1. Get and clean parallel data.
+2. Train a tokenizer.
+3. Turn sentence pairs into tensors with padding and masks.
+4. Define the loss (with label smoothing).
+5. Set up the optimizer and the learning-rate warmup from the paper.
+6. Write the training loop, and run a sanity check before the long run.
+
+**Code:** https://github.com/MadanBelbase/Attention-is-all-you-need-paper-implemenation
+
+## Why Nepali?
+
+Nepali is a low-resource language: there is far less parallel text for it than for English-German or English-French, the pairs used in the original paper. It also brings its own challenges:
+
+- **A different script.** Nepali is written in Devanagari, so a tokenizer built for English will not work well.
+- **Rich word forms.** Postpositions and suffixes attach to words, which creates many rare surface forms.
+- **Different word order.** English is subject-verb-object, while Nepali puts the verb last: "I eat rice" becomes "म भात खान्छु" (literally, "I rice eat"). That makes it a good test of attention, as we saw in Part 1.
+
+The small data size also makes it a realistic test of what a from-scratch model can and cannot do.
+
+## Step 1: The Data
+
+We use the English-Nepali portion of **OPUS-100**, available through Hugging Face (`Helsinki-NLP/opus-100`), which comes with train, validation, and test splits.
+
+Raw parallel data is noisy, so we clean it first. We drop:
+
+- empty lines,
+- very long sentences (over 400 characters),
+- pairs whose lengths are very different (a ratio above 3), which are often misaligned,
+- exact duplicates.
+
+In my run, about **[58,312]** pairs remained from the first 100,000. That is small by machine-translation standards.
+
+{/* TODO: verify the 58,312 figure against your own log */}
+
+One honest observation: the vocabulary learned in the next step contains many software terms such as *file*, *settings*, and *Bluetooth*, and one training example was just "Athens → एथेन्स". This suggests the data leans toward software-interface strings. Keep that in mind when we look at the results, because a model trained on menu text may struggle with everyday sentences.
+
+## Step 2: The Tokenizer
+
+A model cannot read letters. It reads token ids. We need a tokenizer that handles both English and Devanagari, and that does not create a huge vocabulary of rare word forms. The standard answer is **subword tokenization**, which splits rare words into smaller known pieces.
+
+We use **SentencePiece with BPE**, trained on English and Nepali text together, with these settings:
+
+- Joint vocabulary of **16,000 tokens**, shared by both languages.
+- Character coverage **0.9995**, which makes sure Devanagari characters are kept.
+- Special tokens: `<pad>` = 0, `<unk>` = 1, `<bos>` = 2, `<eos>` = 3.
+
+```python
+import sentencepiece as spm
+
+spm.SentencePieceTrainer.train(
+    input='train_en_ne.txt',      # English and Nepali lines mixed, one sentence per line
+    model_prefix='spm_en_ne',
+    vocab_size=16000,
+    model_type='bpe',
+    character_coverage=0.9995,    # keeps the Devanagari characters
+    pad_id=0, unk_id=1, bos_id=2, eos_id=3,
+)
+
+sp = spm.SentencePieceProcessor(model_file='spm_en_ne.model')
+print(sp.encode('I eat rice.', out_type=str))
+print(sp.encode('म भात खान्छु।', out_type=str))
+```
+
+{/* TODO: paste the printed output here, showing how each sentence splits into subwords */}
+
+**Why a joint vocabulary?** Names, numbers, and borrowed English words appear in both languages, and a shared vocabulary lets the model reuse them. It also means the source and target vocabulary sizes are the same, which keeps the model code simple.
+
+{/* TODO (optional): compare vocabulary sizes of 8k, 16k, and 32k and report the effect on the translation score */}
+
+## Step 3: From Sentences to Tensors
+
+Every batch needs sequences of the same length, so we pad them to `seq_len = 100` and tell the model which positions are padding. For each sentence pair, the dataset builds three sequences, following the "shifted right" idea from Part 4:
+
+```python
+# simplified; src_ids and tgt_ids are the token ids of one sentence pair
+enc_pad = seq_len - len(src_ids) - 2       # room for <bos> and <eos>
+dec_pad = seq_len - len(tgt_ids) - 1       # room for <bos> only
+
+encoder_input = [bos] + src_ids + [eos] + [pad] * enc_pad
+decoder_input = [bos] + tgt_ids + [pad] * dec_pad
+label         = tgt_ids + [eos] + [pad] * dec_pad
+```
+
+It also builds the two masks from Part 3:
+
+```python
+encoder_mask = (encoder_input != pad)                          # hides padding: (1, 1, seq_len)
+decoder_mask = (decoder_input != pad) & causal_mask(seq_len)  # hides padding and the future
+```
+
+After batching, `encoder_mask` has shape `(B, 1, 1, seq_len)` and `decoder_mask` has shape `(B, 1, seq_len, seq_len)`. Both broadcast across the attention heads. Sentences that do not fit into 100 tokens (including the special tokens) are filtered out beforehand.
+
+## Step 4: The Loss, with Label Smoothing
+
+The model outputs log-probabilities for every word in the vocabulary. The loss measures how much probability it gave to the correct word, and it ignores padding.
+
+The paper adds **label smoothing** (ε = 0.1). Instead of demanding 100% probability on the correct word, we ask for slightly less and spread the rest over all other words. This discourages the model from becoming overconfident. The paper notes that it hurts perplexity but improves accuracy and BLEU.
+
+Because our model already applies `log_softmax`, we cannot use `CrossEntropyLoss` (it would apply softmax twice). We write the loss ourselves:
+
+```python
+class LabelSmoothingLoss(nn.Module):
+    def __init__(self, pad_id: int, smoothing: float = 0.1):
+        super().__init__()
+        self.pad_id = pad_id
+        self.smoothing = smoothing
+
+    def forward(self, log_probs, target):
+        # log_probs: (N, vocab_size), target: (N)
+        nll = -log_probs.gather(1, target.unsqueeze(1)).squeeze(1)   # loss on the right word
+        smooth = -log_probs.mean(dim=-1)                             # spread over all words
+        loss = (1.0 - self.smoothing) * nll + self.smoothing * smooth
+
+        keep = target != self.pad_id                                 # ignore padding
+        return (loss * keep).sum() / keep.sum()
+```
+
+**A useful sanity check:** before training, a model that guesses uniformly has a loss of ln(vocab size). For a 16,000-word vocabulary, that is about **9.68**. My first training step printed a loss of about 9.7, which is exactly what we expect.
+
+## Step 5: Optimizer and Learning-Rate Warmup
+
+The paper trains with Adam (β₁ = 0.9, β₂ = 0.98, ε = 10⁻⁹) and a special learning-rate schedule: the rate rises linearly for the first 4,000 steps, then decays with the inverse square root of the step number:
+
+$$
+\text{lrate} = d_{\text{model}}^{-0.5} \cdot \min\left(\text{step}^{-0.5},\; \text{step} \cdot \text{warmup\_steps}^{-1.5}\right)
+$$
+
+**Why warm up?** At the start, the weights are random and the gradients are noisy. A big learning rate at that moment can throw training off course. Starting small and ramping up keeps early training stable.
+
+We scale the schedule so that its peak equals a learning rate we choose, which makes it easy to tune:
+
+```python
+from torch.optim.lr_scheduler import LambdaLR
+
+optimizer = torch.optim.Adam(model.parameters(), lr=peak_lr, betas=(0.9, 0.98), eps=1e-9)
+
+def make_scheduler(optimizer, warmup_steps):
+    def lr_lambda(step):
+        step = max(step, 1)
+        return min(step ** -0.5, step * warmup_steps ** -1.5) * warmup_steps ** 0.5
+    return LambdaLR(optimizer, lr_lambda)
+
+scheduler = make_scheduler(optimizer, warmup_steps)
+```
+
+In the first run on my laptop, the log showed a learning rate of about `8.5e-07` at step 34. That is the warmup working: tiny at the start, and growing toward the peak.
+
+## Step 6: The Training Loop
+
+Every step does the same thing: encode, decode, project, compute the loss, and update.
+
+```python
+for batch in train_loader:
+    encoder_input = batch['encoder_input'].to(device)   # (B, seq_len)
+    decoder_input = batch['decoder_input'].to(device)
+    encoder_mask = batch['encoder_mask'].to(device)     # (B, 1, 1, seq_len)
+    decoder_mask = batch['decoder_mask'].to(device)     # (B, 1, seq_len, seq_len)
+    label = batch['label'].to(device)
+
+    encoder_output = model.encode(encoder_input, encoder_mask)
+    decoder_output = model.decode(decoder_input, encoder_output, decoder_mask, encoder_mask)
+    log_probs = model.projection(decoder_output)         # (B, seq_len, vocab_size)
+
+    loss = criterion(log_probs.view(-1, vocab_size), label.view(-1))
+
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+    scheduler.step()
+```
+
+After every epoch, the script translates a few hundred validation sentences, computes the scores (explained in Part 6), and saves a checkpoint. It also writes the per-epoch losses and scores to a file, which we will use for plots.
+
+### Sanity check first: overfit 100 sentences
+
+Before a multi-hour run, train on just 100 sentences for many epochs, with label smoothing switched off. A working model should **memorize** them: the loss should fall close to zero, and the translations of those sentences should match the references. If it cannot, there is still a bug in the model, the masks, or the loop. This five-minute test saved me hours.
+
+## Configuration and Compute
+
+The paper's base model has about 65 million parameters. For a small dataset, we use a smaller model:
+
+| Setting | Paper (base) | This series |
+|---|---|---|
+| d_model | 512 | 256 |
+| d_ff | 2048 | 1024 |
+| Layers (N) | 6 | 3 |
+| Heads (h) | 8 | 4 |
+| Dropout | 0.1 | 0.1 |
+| Label smoothing | 0.1 | 0.1 |
+| Warmup steps | 4000 | [1000] |
+| Peak learning rate | schedule-based | [5e-4] |
+| Parameters | about 65M | about 17.8M |
+
+On my laptop, one epoch took about 70 minutes, so a full run would have taken most of a day. I moved training to a free cloud GPU (Google Colab), pulled the code from a private GitHub repo, and saved checkpoints to Google Drive so that a disconnected session could resume.
+
+{/* TODO: add your actual training time per epoch and total epochs; confirm the bracketed warmup steps and peak learning rate */}
+
+## My Experience
+
+{/* TODO: write 3-4 sentences in your own voice. Ideas: the first overfit test and what it caught, the first time the loss dropped below 9, the slow laptop epochs, moving to Colab, or a mistake in the data pipeline. */}
+
+
+
+## What's Next
+
+In **Part 6**, the final post, we evaluate the trained model with BLEU and chrF, look at real translations (good and bad), visualize what the attention heads learned, share the lessons from the project, and look at how this architecture grew into BERT and GPT.
+
+**Code:** https://github.com/MadanBelbase/Attention-is-all-you-need-paper-implemenation
+
+If this was useful, follow along for the final part, and feel free to leave questions or corrections in the comments.
+
+## References
+
+1. Vaswani et al., [Attention Is All You Need (2017)](https://arxiv.org/abs/1706.03762).
+2. Zhang et al., *Improving Massively Multilingual Neural Machine Translation and Zero-Shot Translation* (2020), the source of OPUS-100.
+3. Kudo and Richardson, *SentencePiece: A simple and language independent subword tokenizer and detokenizer* (2018).
+4. Kingma and Ba, *Adam: A Method for Stochastic Optimization* (2014).
+5. Szegedy et al., *Rethinking the Inception Architecture for Computer Vision* (2016), which introduced label smoothing.
+6. Harvard NLP, [The Annotated Transformer](https://nlp.seas.harvard.edu/annotated-transformer/).
