@@ -5,23 +5,19 @@ pubDate: "2026-12-14"
 tags: ["Machine Learning", "Deep Learning", "Transformers", "PyTorch", "NLP", "Machine Translation", "Nepali"]
 ---
 
-{/* TODO: add BlogImage imports and figures if you have them, as in Part 4 */}
 
-## Introduction
+We completed the model design in the previous blogs while simultaneously implementing the code. So far, we have implemented multi-head attention, positional encoding, the encoder, and the decoder. However, even after putting all these components together, our Transformer model still translates nothing. In this blog, we will explore the remaining parts of the implementation and understand what is missing.
 
-The model is complete. We have multi-head attention, positional encoding, the encoder, and the decoder. But a Transformer with random weights translates to nothing, so now we need to teach it.
+In this post, we will train our Transformer model for English-to-Nepali translation. The training pipeline consists of six steps:
 
-In this post, we train it for English-to-Nepali translation. The pipeline has six steps:
-
-1. Get and clean parallel data.
+1. Collect and clean parallel datasets.
 2. Train a tokenizer.
-3. Turn sentence pairs into tensors with padding and masks.
-4. Define the loss (with label smoothing).
-5. Set up the optimizer and the learning-rate warmup from the paper.
-6. Write the training loop, and run a sanity check before the long run.
+3. Convert sentence pairs into tensors with padding and masks.
+4. Define the loss function using label smoothing.
+5. Configure the optimizer and learning-rate warmup schedule from the original paper.
+6. Implement the training loop and run a sanity check before starting the full training process.
 
 **Code:** https://github.com/MadanBelbase/Attention-is-all-you-need-paper-implemenation
-
 ## Why Nepali?
 
 Nepali is a low-resource language: there is far less parallel text for it than for English-German or English-French, the pairs used in the original paper. It also brings its own challenges:
@@ -211,6 +207,9 @@ On my laptop, one epoch took about 70 minutes, so a full run would have taken mo
 {/* TODO: add your actual training time per epoch and total epochs; confirm the bracketed warmup steps and peak learning rate */}
 
 ## My Experience
+
+
+
 
 {/* TODO: write 3-4 sentences in your own voice. Ideas: the first overfit test and what it caught, the first time the loss dropped below 9, the slow laptop epochs, moving to Colab, or a mistake in the data pipeline. */}
 
